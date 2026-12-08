@@ -34,6 +34,12 @@ wrangler d1 execute kats-checkin --remote --file=./schema.sql
 
 ## 3b. Load the 2026/27 season fixtures (optional but recommended)
 
+**No longer needed from next season onward** — see "Auto-syncing check-in
+fixtures from PlayHQ" further down; this file exists only because it
+pre-dates that feature and nobody's deleted the already-loaded 2026/27
+rows. Kept here as-is for this season and as a reference for the data
+shape.
+
 ```bash
 wrangler d1 execute kats-checkin --remote --file=./seed-fixtures.sql
 ```
@@ -286,3 +292,54 @@ own "Add calendar by URL" flow (Google Calendar, Outlook, etc.).
 No extra setup beyond the steps above — it reuses the same
 `PLAYHQ_API_KEY`/`playhq_cache` already configured for fixtures/ladder; it
 just renders whatever `getFixturesPayload()` returns, scores included.
+
+### Auto-syncing check-in fixtures from PlayHQ
+
+The check-in tool's `games` table (what `worker/seed-fixtures.sql` used to
+have to populate by hand each season) now fills in on its own from the
+same live PlayHQ data as the public fixtures page, in two ways:
+
+1. **Automatic, insert-only** (`syncGamesFromPlayHQ()`, runs on every
+   `GET /api/state`): adds any PlayHQ fixture that doesn't already have a
+   row in `games` (matched by PlayHQ's own game id, or by date as a
+   fallback for rows entered by hand before this existed) — covers next
+   season's schedule, a rescheduled game, or a final added mid-season,
+   with zero admin action needed. It deliberately **never** touches a row
+   that already exists: once a game is in the table, this won't overwrite
+   it, so a manual correction an admin makes isn't at risk of being
+   silently reverted next time PlayHQ's cache refreshes. Cheap to call on
+   every request — it reuses `getFixturesPayload()`'s own cache, and skips
+   all D1 writes once a given PlayHQ snapshot (by its `updatedAt`, tracked
+   in `config.games_synced_at`) has already been synced.
+2. **Manual, admin-triggered full refresh** (`POST /api/games/resync`, the
+   "🔄 Pull latest fixtures from PlayHQ" button in the check-in admin
+   panel's ⚙ settings): forces a fresh PlayHQ fetch (bypasses the normal
+   10-minute cache) and **overwrites** every matched game's
+   opponent/date/time/location/notes with the latest PlayHQ data —
+   preserving the row's existing `id`, so any availability already
+   recorded against it stays linked. Use this once to pull in a PlayHQ-
+   side correction (e.g. the DST kickoff-time bug above, once fixed) or
+   after an admin suspects the stored fixtures have drifted from PlayHQ.
+   Routine polling goes straight back to insert-only after that, so edits
+   made afterward are safe again.
+
+Neither path deletes a game PlayHQ no longer lists (a cancelled fixture,
+say) — the admin's existing manual edit/delete UI handles that, and still
+works exactly as before for genuinely one-off entries PlayHQ doesn't know
+about (a social match, a training session).
+
+**Local date/time conversion caveat**: `toPacificDateParts()` converts
+PlayHQ's UTC `dateTime` to a local Pacific date/time for the `games` table
+using `Intl.DateTimeFormat` with an explicit `timeZone: "America/Vancouver"`
+— the textbook DST-safe approach, and *not* where the DST bug described
+above comes from (that's bad data from PlayHQ itself, reproduced
+faithfully here same as on the public page). It's unverified against the
+actual Cloudflare Workers runtime, though: this build environment's own
+Node happened to have stale timezone-rule data (it reported `2026-11-10`
+as still being on summer time, which is wrong — DST ends in early
+November), and while Cloudflare's `workerd` runtime is generally kept
+current, that's not something this environment could confirm directly. If
+a *newly*-synced fixture's local time on the check-in page looks off by an
+hour in a way the public fixtures page doesn't (which converts to local
+time in the visitor's own browser, not in the Worker), that function is
+the first place to check.

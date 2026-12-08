@@ -404,6 +404,145 @@ async function getFixturesPayload(env, db) {
   }
 }
 
+// Strips a PlayHQ team's division suffix down to a short club name for
+// display in the check-in tool, e.g. "Bruins Men's Division 2" -> "Bruins"
+// (matches the short names already used in worker/seed-fixtures.sql).
+function shortTeamName(fullName) {
+  const name = String(fullName || "").replace(/\s+(Men's|Women's)\s+Division\s+\d+\s*$/i, "").trim();
+  return name || fullName || "TBC";
+}
+
+// Converts a PlayHQ UTC game dateTime into the check-in tool's local
+// (Pacific) date/time fields, DST-aware via Intl rather than any fixed
+// offset -- see the "PlayHQ live fixtures" README section's timezone note.
+// If PlayHQ's own instant is wrong, this will faithfully reflect that same
+// wrongness (consistent with the public fixtures page), not introduce a
+// second, different error.
+function toPacificDateParts(isoUtc) {
+  const d = new Date(isoUtc);
+  if (isNaN(d.getTime())) return null;
+  const parts = {};
+  for (const part of new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Vancouver",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(d)) {
+    parts[part.type] = part.value;
+  }
+  if (!parts.year || !parts.hour) return null;
+  const hour = parts.hour === "24" ? "00" : parts.hour; // some engines emit "24" for midnight
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${hour}:${parts.minute}` };
+}
+
+// Auto-populates the check-in tool's `games` table from the same live
+// PlayHQ fixtures the public site shows, so admin no longer has to
+// manually type in the season's schedule (see worker/seed-fixtures.sql,
+// which this replaces for future seasons/fixtures).
+//
+// Deliberately INSERT-ONLY: it never updates or overwrites a game that's
+// already in the table (matched by PlayHQ's own game id, or by date as a
+// fallback for the rows originally entered by hand before this existed).
+// If it instead kept overwriting fields on every sync, any manual
+// correction an admin makes (e.g. fixing a PlayHQ kickoff-time error --
+// see the DST bug noted in README.md) would just get silently reverted
+// the next time PlayHQ's cache refreshes. New fixtures (next season, a
+// rescheduled game, a final added mid-season) still show up automatically
+// either way, since those don't exist in the table yet to protect.
+//
+// Cheap to call on every /api/state request: reuses getFixturesPayload's
+// own cache (no extra PlayHQ calls most of the time), and skips all D1
+// writes entirely once a given PlayHQ snapshot (by its updatedAt) has
+// already been synced -- so normal check-in polling doesn't hammer D1.
+async function syncGamesFromPlayHQ(env, db) {
+  let payload;
+  try {
+    payload = await getFixturesPayload(env, db);
+  } catch (err) {
+    return; // PlayHQ/Worker trouble -- never block check-in on this
+  }
+  if (!payload || !Array.isArray(payload.games) || !payload.updatedAt) return;
+
+  const marker = await db.prepare("SELECT value FROM config WHERE key = 'games_synced_at'").first();
+  if (marker && marker.value === payload.updatedAt) return; // already synced this snapshot
+
+  const existingRows = (await db.prepare("SELECT id, date FROM games").all()).results || [];
+  const existingIds = new Set(existingRows.map((r) => r.id));
+  const existingDates = new Set(existingRows.map((r) => r.date));
+
+  for (const g of payload.games) {
+    if (!g.id || !g.date || existingIds.has(g.id)) continue;
+    const local = toPacificDateParts(g.date);
+    if (!local || existingDates.has(local.date)) continue; // already have a game that day (e.g. hand-seeded)
+
+    const isHome = /kats/i.test(String(g.homeTeam || ""));
+    const opponent = shortTeamName(isHome ? g.awayTeam : g.homeTeam);
+    await db
+      .prepare("INSERT INTO games (id, opponent, date, time, location, notes, created_at) VALUES (?,?,?,?,?,?,?)")
+      .bind(g.id, opponent.slice(0, 80), local.date, local.time, String(g.venue || "").slice(0, 120), String(g.round || "").slice(0, 300), nowIso())
+      .run();
+    existingIds.add(g.id);
+    existingDates.add(local.date);
+  }
+
+  await setConfigValue(db, "games_synced_at", payload.updatedAt);
+}
+
+// Admin-triggered, one-time full refresh (POST /api/games/resync): unlike
+// syncGamesFromPlayHQ above, this OVERWRITES every matched game's fields
+// with the latest PlayHQ data -- for deliberately pulling in a correction
+// (e.g. a kickoff time PlayHQ fixed) rather than waiting for a brand-new
+// fixture to show up on its own. The existing row's `id` is preserved on
+// a match, so any availability already recorded against it stays linked.
+// Routine polling goes back to the insert-only behavior straight after,
+// so an admin's own edits made afterward won't get reverted by it.
+async function resyncGamesFromPlayHQ(env, db) {
+  // Force a fresh PlayHQ fetch rather than serving the up-to-10-minute
+  // cache -- an explicit "get me the latest" action should mean it.
+  await db.prepare("DELETE FROM playhq_cache WHERE cache_key = 'fixtures'").run();
+  const payload = await getFixturesPayload(env, db); // lets the caller see a real error if this fails
+
+  const existingRows = (await db.prepare("SELECT id, date FROM games").all()).results || [];
+  const byId = new Map(existingRows.map((r) => [r.id, r]));
+  const byDate = new Map(existingRows.map((r) => [r.date, r]));
+
+  let updated = 0;
+  let inserted = 0;
+  for (const g of payload.games || []) {
+    if (!g.id || !g.date) continue;
+    const local = toPacificDateParts(g.date);
+    if (!local) continue;
+
+    const isHome = /kats/i.test(String(g.homeTeam || ""));
+    const opponent = shortTeamName(isHome ? g.awayTeam : g.homeTeam).slice(0, 80);
+    const location = String(g.venue || "").slice(0, 120);
+    const notes = String(g.round || "").slice(0, 300);
+    const match = byId.get(g.id) || byDate.get(local.date);
+
+    if (match) {
+      await db
+        .prepare("UPDATE games SET opponent=?, date=?, time=?, location=?, notes=?, updated_at=? WHERE id=?")
+        .bind(opponent, local.date, local.time, location, notes, nowIso(), match.id)
+        .run();
+      updated++;
+    } else {
+      await db
+        .prepare("INSERT INTO games (id, opponent, date, time, location, notes, created_at) VALUES (?,?,?,?,?,?,?)")
+        .bind(g.id, opponent, local.date, local.time, location, notes, nowIso())
+        .run();
+      byId.set(g.id, { id: g.id, date: local.date });
+      byDate.set(local.date, { id: g.id, date: local.date });
+      inserted++;
+    }
+  }
+
+  await setConfigValue(db, "games_synced_at", payload.updatedAt);
+  return { updated, inserted, updatedAt: payload.updatedAt };
+}
+
 function icsEscape(text) {
   return String(text == null ? "" : text)
     .replace(/\\/g, "\\\\")
@@ -639,6 +778,7 @@ export default {
     try {
       // ---------- GET /api/state ----------
       if (path === "/api/state" && request.method === "GET") {
+        await syncGamesFromPlayHQ(env, db);
         const [cfg, roster, games, availability] = await Promise.all([
           getConfig(db),
           db.prepare("SELECT id, name FROM roster ORDER BY name COLLATE NOCASE").all(),
@@ -692,6 +832,21 @@ export default {
           .bind(id, opponent, date, (body.time || "").toString(), (body.location || "").toString().slice(0, 120), (body.notes || "").toString().slice(0, 300), nowIso())
           .run();
         return json({ id }, { status: 201 }, origin);
+      }
+
+      // ---------- POST /api/games/resync ----------
+      // Admin-triggered one-time pull of the latest PlayHQ data, overwriting
+      // matched games (preserving their id, so availability stays linked)
+      // rather than the hands-off insert-only sync /api/state does on every
+      // load. See resyncGamesFromPlayHQ() above.
+      if (path === "/api/games/resync" && request.method === "POST") {
+        if (!(await requireAdmin(request, db))) return json({ error: "Admin PIN required." }, { status: 401 }, origin);
+        try {
+          const result = await resyncGamesFromPlayHQ(env, db);
+          return json(result, { status: 200 }, origin);
+        } catch (err) {
+          return json({ error: "Couldn't reach PlayHQ: " + err.message }, { status: 502 }, origin);
+        }
       }
 
       // ---------- PUT /api/games/:id ----------

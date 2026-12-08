@@ -625,6 +625,26 @@
         .catch(function (e) { $("#panelError").textContent = e.message || "Couldn't save — try again."; });
     });
 
+    $("#panelSyncPlayhqBtn").addEventListener("click", function () {
+      var btn = $("#panelSyncPlayhqBtn");
+      btn.disabled = true;
+      btn.textContent = "Syncing…";
+      api("/api/games/resync", { method: "POST", admin: true })
+        .then(function (res) {
+          return loadState().then(function () {
+            var added = res.inserted || 0;
+            var updated = res.updated || 0;
+            if (!added && !updated) showToast("Already up to date with PlayHQ.");
+            else showToast("Synced: " + updated + " updated, " + added + " added.");
+          });
+        })
+        .catch(function (e) { showToast(e.message || "Couldn't reach PlayHQ — try again shortly."); })
+        .finally(function () {
+          btn.disabled = false;
+          btn.textContent = "🔄 Pull latest fixtures from PlayHQ";
+        });
+    });
+
     $("#panelSavePinBtn").addEventListener("click", function () {
       var pin = $("#panelNewPin").value.trim();
       var err = $("#panelError");
