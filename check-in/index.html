@@ -182,6 +182,11 @@
           <button type="button" class="btn btn-outline-green" id="panelSaveNameBtn" style="flex:1;">Save team name</button>
         </div>
 
+        <p class="hint">Fixtures auto-fill from PlayHQ as new ones are scheduled — you don't need to add them by hand. If PlayHQ corrects something (a kickoff time, venue), pull the latest here; it won't touch any fixture you've edited yourself since the last sync.</p>
+        <div class="modal-actions" style="margin-bottom:18px;">
+          <button type="button" class="btn btn-outline-green" id="panelSyncPlayhqBtn" style="flex:1;">🔄 Pull latest fixtures from PlayHQ</button>
+        </div>
+
         <div class="field">
           <label for="panelNewPin">Change admin PIN</label>
           <input id="panelNewPin" inputmode="numeric" maxlength="12" placeholder="New PIN" />
